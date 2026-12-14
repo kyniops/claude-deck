@@ -17,6 +17,9 @@ Les exécutables ne sont pas signés : Windows SmartScreen peut afficher « Wind
 
 ## Fonctions
 
+- **Suivi des sessions Claude** : chaque panneau affiche « Travaille », « Attend ta validation » ou « Terminé », l'onglet de l'espace aussi, et une notification Windows prévient quand un Claude hors de vue a fini ou attend ta validation. Fonctionne via des hooks HTTP locaux passés à `claude --settings`, sans modifier tes réglages Claude.
+- **Reprise des conversations** : au redémarrage, chaque panneau rouvre sa conversation (`claude --resume <id>`).
+- **Mise à jour automatique** (version installée) : téléchargement en arrière-plan, installation au redémarrage. La version portable signale les nouvelles versions.
 - **Espaces de travail** en onglets colorés. Chaque espace garde ses terminaux, leur disposition et un dossier de projet, même après redémarrage.
 - **Mosaïque** : nouveau terminal à droite ou en bas, séparations redimensionnables (double-clic pour égaliser), panneau agrandi en plein écran.
 - **Glisser-déposer** : glisse l'en-tête d'un panneau sur le bord d'un autre pour le placer, au centre pour échanger, sur un onglet pour l'envoyer dans cet espace, sur **+** pour en créer un.

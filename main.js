@@ -1,14 +1,22 @@
-// Claude Deck — process principal Electron : fenêtre, pseudo-terminaux (node-pty), dialogues.
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+// Claude Deck — process principal Electron : fenêtre, pseudo-terminaux (node-pty), hooks Claude, mises à jour.
+const { app, BrowserWindow, ipcMain, dialog, shell, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const http = require('http');
+const crypto = require('crypto');
 const pty = require('@lydell/node-pty');
 
 if (process.env.DECK_USERDATA) app.setPath('userData', process.env.DECK_USERDATA);
+app.setAppUserModelId('io.github.kyniops.claudedeck');
 
+const REPO = 'kyniops/claude-deck';
 const ptys = new Map(); // id -> { proc, buf, timer }
 let win = null;
+
+// Une seule instance : relancer l'app ramène la fenêtre existante.
+if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
 
 // ---------- Shell ----------
 function findShell() {
@@ -27,6 +35,46 @@ function shellArgs(cmd, profile) {
   return cmd ? [...base, '-NoExit', '-Command', cmd] : base;
 }
 
+// ---------- Hooks Claude Code ----------
+// Chaque terminal Claude reçoit un fichier --settings dont les hooks HTTP
+// renvoient ses événements (prompt envoyé, outil, permission, fin) à ce serveur local.
+const HOOK_TOKEN = crypto.randomBytes(16).toString('hex');
+const HOOK_EVENTS = ['UserPromptSubmit', 'PostToolUse', 'Notification', 'Stop', 'SessionEnd'];
+let hookPort = 0;
+
+const hookServer = http.createServer((req, res) => {
+  const m = /^\/hook\/([\w-]+)\?t=([0-9a-f]+)$/.exec(req.url || '');
+  if (req.method !== 'POST' || !m || m[2] !== HOOK_TOKEN) { res.writeHead(404); res.end(); return; }
+  let body = '';
+  req.on('data', (c) => { if (body.length < 1e6) body += c; });
+  req.on('end', () => {
+    res.writeHead(200); res.end();
+    let j;
+    try { j = JSON.parse(body); } catch { return; }
+    send('claude:event', m[1], {
+      event: j.hook_event_name,
+      sessionId: j.session_id,
+      type: j.notification_type || '',
+      message: typeof j.message === 'string' ? j.message.slice(0, 300) : '',
+      tool: j.tool_name || '',
+    });
+  });
+});
+hookServer.listen(0, '127.0.0.1', () => { hookPort = hookServer.address().port; });
+
+function hookSettingsFile(id) {
+  const dir = path.join(app.getPath('userData'), 'hooks');
+  fs.mkdirSync(dir, { recursive: true });
+  const url = `http://127.0.0.1:${hookPort}/hook/${id}?t=${HOOK_TOKEN}`;
+  const hooks = {};
+  for (const e of HOOK_EVENTS) hooks[e] = [{ hooks: [{ type: 'http', url, timeout: 3 }] }];
+  const file = path.join(dir, `${id}.json`);
+  fs.writeFileSync(file, JSON.stringify({ hooks }));
+  return file;
+}
+const isClaudeCmd = (cmd) => /^claude(\s|$)/.test(cmd || '');
+const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+
 // ---------- État de la fenêtre ----------
 const winStateFile = () => path.join(app.getPath('userData'), 'window.json');
 function loadWinState() {
@@ -43,12 +91,12 @@ function createWindow() {
   win = new BrowserWindow({
     x: st.x, y: st.y, width: st.width, height: st.height,
     minWidth: 720, minHeight: 460,
-    backgroundColor: '#0b0c0f',
+    backgroundColor: '#000000',
     title: 'Claude Deck',
     icon: path.join(__dirname, 'build', 'icon.png'),
     show: false,
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#0b0c0f', symbolColor: '#8b8f9a', height: 42 },
+    titleBarOverlay: { color: '#000000', symbolColor: '#8f8d84', height: 42 },
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -62,7 +110,7 @@ function createWindow() {
   win.once('ready-to-show', () => win.show());
   win.on('close', saveWinState);
   win.on('closed', () => { killAll(); win = null; });
-  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   // Débogage : DECK_DEBUG=1 affiche la console de l'interface, DECK_SHOT=fichier.png capture puis quitte.
@@ -96,10 +144,14 @@ function flush(id) {
   if (p.buf) { send('pty:data', id, p.buf); p.buf = ''; }
 }
 
-ipcMain.handle('pty:spawn', (_e, { id, cwd, cmd, profile, cols, rows }) => {
+ipcMain.handle('pty:spawn', (_e, { id, cwd, cmd, profile, hooks, cols, rows }) => {
   kill(id);
-  let dir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-  const proc = pty.spawn(SHELL, shellArgs(cmd, profile), {
+  const dir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+  let line = cmd || '';
+  if (hooks && hookPort && isClaudeCmd(line) && process.platform === 'win32') {
+    try { line += ` --settings ${psQuote(hookSettingsFile(id))}`; } catch {}
+  }
+  const proc = pty.spawn(SHELL, shellArgs(line, profile), {
     name: 'xterm-256color',
     cols: Math.max(cols || 80, 2),
     rows: Math.max(rows || 24, 2),
@@ -127,6 +179,10 @@ ipcMain.on('pty:resize', (_e, id, cols, rows) => {
   try { ptys.get(id)?.proc.resize(Math.max(cols, 2), Math.max(rows, 2)); } catch {}
 });
 ipcMain.on('pty:kill', (_e, id) => kill(id));
+ipcMain.on('pty:forget', (_e, id) => {
+  kill(id);
+  try { fs.rmSync(path.join(app.getPath('userData'), 'hooks', `${id}.json`), { force: true }); } catch {}
+});
 
 function kill(id) {
   const p = ptys.get(id);
@@ -137,8 +193,65 @@ function kill(id) {
 }
 function killAll() { for (const id of [...ptys.keys()]) kill(id); }
 
+// ---------- Notifications ----------
+ipcMain.on('notify', (_e, { title, body, paneId }) => {
+  if (!Notification.isSupported()) return;
+  const n = new Notification({ title, body, icon: path.join(__dirname, 'build', 'icon.png'), silent: false });
+  n.on('click', () => {
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.show(); win.focus();
+    send('pane:focus', paneId);
+  });
+  n.show();
+});
+ipcMain.on('win:flash', () => { if (win && !win.isFocused()) win.flashFrame(true); });
+
+// ---------- Mises à jour ----------
+// Installeur NSIS : electron-updater télécharge et installe depuis les releases GitHub.
+// Version portable : pas d'auto-installation, on signale la nouvelle version avec un lien.
+let upd = { state: 'idle' };
+let autoUpdater = null;
+const isPortable = () => !!process.env.PORTABLE_EXECUTABLE_DIR;
+function setUpd(s) { upd = { ...s }; send('update:state', upd); }
+const newer = (a, b) => {
+  const pa = a.split('.').map(Number), pb = b.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  return false;
+};
+
+async function checkUpdates(manual = false) {
+  if (!app.isPackaged) { if (manual) setUpd({ state: 'dev' }); return; }
+  if (isPortable()) {
+    setUpd({ state: 'checking' });
+    try {
+      const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { 'User-Agent': 'ClaudeDeck' } });
+      const j = await r.json();
+      const v = String(j.tag_name || '').replace(/^v/, '');
+      if (v && newer(v, app.getVersion())) setUpd({ state: 'portable', version: v, url: j.html_url });
+      else setUpd({ state: 'latest' });
+    } catch (err) { setUpd({ state: 'error', message: err.message }); }
+    return;
+  }
+  if (!autoUpdater) {
+    autoUpdater = require('electron-updater').autoUpdater;
+    autoUpdater.autoDownload = true;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.on('checking-for-update', () => setUpd({ state: 'checking' }));
+    autoUpdater.on('update-not-available', () => setUpd({ state: 'latest' }));
+    autoUpdater.on('update-available', (i) => setUpd({ state: 'downloading', version: i.version, percent: 0 }));
+    autoUpdater.on('download-progress', (p) => setUpd({ ...upd, state: 'downloading', percent: Math.round(p.percent) }));
+    autoUpdater.on('update-downloaded', (i) => setUpd({ state: 'ready', version: i.version }));
+    autoUpdater.on('error', (err) => setUpd({ state: 'error', message: String(err?.message || err).split('\n')[0] }));
+  }
+  try { await autoUpdater.checkForUpdates(); } catch {}
+}
+ipcMain.handle('update:get', () => upd);
+ipcMain.on('update:check', () => checkUpdates(true));
+ipcMain.on('update:install', () => { if (autoUpdater && upd.state === 'ready') { killAll(); autoUpdater.quitAndInstall(); } });
+
 // ---------- Divers ----------
-ipcMain.handle('app:info', () => ({ home: os.homedir(), shell: path.basename(SHELL), platform: process.platform }));
+ipcMain.handle('app:info', () => ({ home: os.homedir(), shell: path.basename(SHELL), platform: process.platform, version: app.getVersion(), portable: isPortable() }));
 
 ipcMain.handle('dialog:folder', async (_e, start) => {
   const r = await dialog.showOpenDialog(win, {
@@ -157,5 +270,9 @@ ipcMain.on('win:titlebar', (_e, color, symbolColor) => {
   try { win?.setTitleBarOverlay({ color, symbolColor, height: 42 }); } catch {}
 });
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  createWindow();
+  setTimeout(() => checkUpdates(), 5000);
+  setInterval(() => checkUpdates(), 6 * 3600 * 1000);
+});
 app.on('window-all-closed', () => { killAll(); app.quit(); });

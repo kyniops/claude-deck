@@ -55,7 +55,7 @@ const PROFILES = {
 
 // ---------- État ----------
 const STORE = 'claudedeck.state.v1';
-const defaultSettings = () => ({ theme: 'claude', accent: null, fontSize: 15, fontFamily: 'JetBrainsMono Nerd Font', lineHeight: 1.2, pad: 12, cursorBlink: true, animations: true, defaultCwd: '', gap: 6, loadProfile: false, styleV: 2 });
+const defaultSettings = () => ({ theme: 'claude', accent: null, fontSize: 15, fontFamily: 'JetBrainsMono Nerd Font', lineHeight: 1.2, pad: 12, cursorBlink: true, animations: true, defaultCwd: '', gap: 6, loadProfile: false, styleV: 2, claudeHooks: true, resumeSessions: true, notifications: true });
 const newWs = (name, color) => ({ id: uid(), name, color, cwd: '', layout: null, focused: null, zoomed: null });
 
 function load() {
@@ -76,10 +76,11 @@ function load() {
 let S = load();
 let saveT;
 function save() { clearTimeout(saveT); saveT = setTimeout(() => localStorage.setItem(STORE, JSON.stringify(S)), 250); }
+window.addEventListener('beforeunload', () => { clearTimeout(saveT); localStorage.setItem(STORE, JSON.stringify(S)); });
 
 const RT = new Map();      // id terminal -> runtime (DOM + xterm)
 const wsEls = new Map();   // id espace -> conteneur
-let INFO = { home: '', shell: 'powershell.exe' };
+let INFO = { home: '', shell: 'powershell.exe', version: '' };
 
 const wsById = (id) => S.workspaces.find((w) => w.id === id);
 const activeWs = () => wsById(S.active);
@@ -189,6 +190,7 @@ function applyTheme() {
   st.setProperty('--pad', S.settings.pad + 'px');
   st.setProperty('--term-bg', t.term.background);
   st.setProperty('--ok', t.term.green);
+  st.setProperty('--warn', t.term.yellow);
   document.body.classList.toggle('light', !t.dark);
   document.body.classList.toggle('no-anim', !S.settings.animations);
   const tt = termTheme();
@@ -211,13 +213,14 @@ function makeRuntime(term) {
   const title = h('div', 'pane-title');
   const state = h('div', 'pane-state');
   const sub = h('div', 'pane-sub');
+  const status = h('div', 'pane-status');
   const actions = h('div', 'pane-actions',
     `<button data-act="split-r" title="Nouveau terminal à droite">${I.splitH}</button>` +
     `<button data-act="split-d" title="Nouveau terminal en bas">${I.splitV}</button>` +
     `<button data-act="zoom" title="Agrandir (Ctrl+Shift+Entrée)">${I.max}</button>` +
     `<button data-act="more" title="Plus d'actions">${I.more}</button>` +
     `<button data-act="close" class="close" title="Fermer (Ctrl+Shift+W)">${I.close}</button>`);
-  head.append(ico, title, state, sub, actions);
+  head.append(ico, title, state, status, sub, actions);
   const body = h('div', 'pane-body');
   const host = h('div', 'term-host');
   const exit = h('div', 'pane-exit');
@@ -233,7 +236,7 @@ function makeRuntime(term) {
   xterm.loadAddon(fit);
   xterm.loadAddon(new WebLinksAddon.WebLinksAddon((_e, uri) => api.openUrl(uri)));
 
-  const rt = { id: term.id, el, head, title, sub, state, exit, body, host, xterm, fit, opened: false, alive: false, starting: false, xtitle: '', cwd: '', cols: 0, rows: 0 };
+  const rt = { id: term.id, el, head, title, sub, state, status, cstate: '', hooked: false, exit, body, host, xterm, fit, opened: false, alive: false, starting: false, xtitle: '', cwd: '', cols: 0, rows: 0 };
   xterm.onData((d) => { if (rt.alive) api.write(term.id, d); });
   xterm.onTitleChange((t) => { rt.xtitle = t; updateHead(term.id); });
 
@@ -293,6 +296,17 @@ function scheduleFit(id) {
 
 function termCwd(term) { return term.cwd || wsById(term.ws)?.cwd || S.settings.defaultCwd || INFO.home; }
 
+// Commande réelle : un terminal Claude déjà associé à une session la reprend (claude --resume <id>).
+const isClaude = (cmd) => /^claude(\s|$)/.test(cmd || '');
+const SESSION_RE = /^[0-9a-f][0-9a-f-]{7,63}$/i;
+function effectiveCmd(t) {
+  if (!isClaude(t.cmd) || !t.sessionId || !SESSION_RE.test(t.sessionId) || !S.settings.resumeSessions) return t.cmd;
+  const base = t.cmd
+    .replace(/\s+(--continue|-c)(?=\s|$)/g, '')
+    .replace(/\s+(--resume|-r)(\s+[0-9a-f-]{8,})?(?=\s|$)/gi, '');
+  return `${base} --resume ${t.sessionId}`;
+}
+
 async function startTerm(id) {
   const rt = RT.get(id), term = S.terms[id];
   if (!rt || !term || rt.alive || rt.starting) return;
@@ -301,7 +315,7 @@ async function startTerm(id) {
   rt.starting = true;
   doFit(rt);
   try {
-    const r = await api.spawn({ id, cwd: termCwd(term), cmd: term.cmd, profile: S.settings.loadProfile, cols: rt.xterm.cols, rows: rt.xterm.rows });
+    const r = await api.spawn({ id, cwd: termCwd(term), cmd: effectiveCmd(term), hooks: S.settings.claudeHooks, profile: S.settings.loadProfile, cols: rt.xterm.cols, rows: rt.xterm.rows });
     if (!RT.has(id)) { api.kill(id); return; }
     rt.alive = true; rt.cwd = r.cwd;
     rt.cols = rt.xterm.cols; rt.rows = rt.xterm.rows;
@@ -317,6 +331,7 @@ async function startTerm(id) {
 function restartTerm(id) {
   const rt = RT.get(id);
   if (!rt) return;
+  setCState(id, '');
   api.kill(id);
   rt.alive = false;
   rt.xterm.reset();
@@ -339,12 +354,90 @@ api.onData((id, data) => {
   const rt = RT.get(id);
   if (!rt) return;
   rt.xterm.write(data);
+  if (rt.hooked) return;
   if (!rt.busy) { rt.busy = true; rt.state.className = 'pane-state busy'; }
   clearTimeout(rt.busyT);
-  rt.busyT = setTimeout(() => { rt.busy = false; rt.state.className = 'pane-state' + (rt.alive ? ' live' : ''); }, 900);
+  rt.busyT = setTimeout(() => { rt.busy = false; if (!rt.cstate) rt.state.className = 'pane-state' + (rt.alive ? ' live' : ''); }, 900);
   const t = S.terms[id];
   if (t && t.ws !== S.active) document.querySelector(`.tab[data-ws="${t.ws}"]`)?.classList.add('activity');
 });
+// ---------- État des sessions Claude (hooks) ----------
+const CSTATE = { working: 'Travaille', waiting: 'Attend ta validation', done: 'Terminé' };
+function setCState(id, st) {
+  const rt = RT.get(id);
+  if (!rt) return;
+  rt.cstate = st;
+  rt.state.className = 'pane-state ' + (st || (rt.alive ? 'live' : ''));
+  rt.status.textContent = CSTATE[st] || '';
+  rt.status.className = 'pane-status' + (st ? ' ' + st : '');
+  renderTabStates();
+}
+function wsCState(w) {
+  const rank = { working: 1, done: 2, waiting: 3 };
+  let best = '';
+  for (const id of leaves(w.layout)) {
+    const s = RT.get(id)?.cstate;
+    if (s && rank[s] > (rank[best] || 0)) best = s;
+  }
+  return best;
+}
+function renderTabStates() {
+  for (const w of S.workspaces) {
+    const t = document.querySelector(`.tab[data-ws="${w.id}"]`);
+    if (t) t.dataset.cs = wsCState(w);
+  }
+}
+const paneSeen = (id) => {
+  const t = S.terms[id];
+  return !!t && document.hasFocus() && S.active === t.ws && wsById(t.ws)?.focused === id;
+};
+function notifyPane(id, what, detail) {
+  const t = S.terms[id], rt = RT.get(id);
+  if (!t || !rt || !S.settings.notifications) return;
+  const now = Date.now();
+  if (rt.lastNotif && now - rt.lastNotif < 3000) return;
+  rt.lastNotif = now;
+  const w = wsById(t.ws);
+  api.notify({ title: `${rt.title.textContent} · ${w?.name || ''}`, body: detail ? `Claude ${what} : ${detail}` : `Claude ${what}.`, paneId: id });
+  api.flash();
+}
+api.onClaude((id, ev) => {
+  const t = S.terms[id], rt = RT.get(id);
+  if (!t || !rt) return;
+  if (!rt.hooked) { rt.hooked = true; clearTimeout(rt.busyT); rt.busy = false; }
+  if (ev.sessionId && SESSION_RE.test(ev.sessionId) && t.sessionId !== ev.sessionId) { t.sessionId = ev.sessionId; save(); }
+  const seen = paneSeen(id);
+  switch (ev.event) {
+    case 'UserPromptSubmit':
+    case 'PostToolUse':
+      setCState(id, 'working');
+      break;
+    case 'Notification':
+      if (ev.type === 'idle_prompt') break;
+      if (ev.type && !['permission_prompt', 'elicitation_dialog'].includes(ev.type)) break;
+      setCState(id, 'waiting');
+      if (!seen) notifyPane(id, 'attend ta validation', ev.message);
+      break;
+    case 'Stop':
+      setCState(id, seen ? '' : 'done');
+      if (!seen) notifyPane(id, 'a terminé');
+      break;
+    case 'SessionEnd':
+      setCState(id, '');
+      break;
+  }
+});
+api.onFocusPane((id) => {
+  const t = S.terms[id];
+  if (!t) return;
+  activate(t.ws);
+  setTimeout(() => focusTerm(id), 80);
+});
+window.addEventListener('focus', () => {
+  const f = activeWs()?.focused;
+  if (f && RT.get(f)?.cstate === 'done') setCState(f, '');
+});
+
 api.onExit((id, code) => {
   const rt = RT.get(id);
   if (!rt) return;
@@ -519,6 +612,7 @@ function renderTabs() {
     return t;
   });
   box.replaceChildren(...tabs);
+  renderTabStates();
   requestAnimationFrame(moveIndicator);
 }
 function moveIndicator() {
@@ -649,6 +743,7 @@ function duplicateWs(id) {
     if (n.t === 'split') return { t: 'split', dir: n.dir, sizes: [...n.sizes], kids: n.kids.map(clone) };
     const t = S.terms[n.id], nid = uid();
     S.terms[nid] = { ...t, id: nid };
+    delete S.terms[nid].sessionId;
     return { t: 'leaf', id: nid };
   };
   const w = newWs(`${src.name} (copie)`, src.color);
@@ -702,7 +797,7 @@ async function addCustom() {
 }
 
 function disposeTerm(id) {
-  api.kill(id);
+  api.forget(id);
   const rt = RT.get(id);
   if (rt) { clearTimeout(rt.fitT); clearTimeout(rt.busyT); try { rt.xterm.dispose(); } catch {} rt.el.remove(); }
   RT.delete(id);
@@ -737,6 +832,7 @@ function setFocused(id) {
   const w = wsById(t.ws);
   if (w.focused !== id) { w.focused = id; save(); }
   for (const lid of leaves(w.layout)) RT.get(lid)?.el.classList.toggle('focused', lid === id);
+  if (RT.get(id)?.cstate === 'done') setCState(id, '');
   renderStatus();
 }
 function focusTerm(id) { setFocused(id); RT.get(id)?.xterm.focus(); }
@@ -832,7 +928,9 @@ function paneAction(id, act, btn) {
     const others = S.workspaces.filter((w) => w.id !== t.ws);
     menu([
       { label: 'Renommer', icon: 'edit', action: () => renameTerm(id) },
-      { label: 'Relancer', icon: 'restart', action: () => restartTerm(id) },
+      { label: t.sessionId && isClaude(t.cmd) ? 'Relancer (reprend la conversation)' : 'Relancer', icon: 'restart', action: () => restartTerm(id) },
+      ...(isClaude(t.cmd) ? [{ label: 'Nouvelle conversation', icon: 'plus', action: () => { delete t.sessionId; save(); restartTerm(id); } }] : []),
+      ...(t.sessionId ? [{ label: 'Copier l\'ID de session', icon: 'copy', action: () => { navigator.clipboard.writeText(t.sessionId); toast('ID de session copié'); } }] : []),
       '-',
       { label: 'Déplacer à gauche', icon: 'left', hint: 'Ctrl+Alt+←', action: () => moveDir(id, 'left') },
       { label: 'Déplacer à droite', icon: 'right', hint: 'Ctrl+Alt+→', action: () => moveDir(id, 'right') },
@@ -1117,6 +1215,11 @@ function openSettings() {
         <div class="opt"><div class="ol">Curseur clignotant</div><button class="toggle${st.cursorBlink ? ' on' : ''}" data-t="cursorBlink"></button></div>
         <div class="opt"><div class="ol">Charger le profil PowerShell<small>Pour les nouveaux terminaux. Désactivé = démarrage plus rapide.</small></div><button class="toggle${st.loadProfile ? ' on' : ''}" data-t="loadProfile"></button></div>
       </div>
+      <div class="sec"><h4>Claude</h4>
+        <div class="opt"><div class="ol">Suivi des sessions<small>Affiche « Travaille », « Attend ta validation », « Terminé ». Nouveaux terminaux.</small></div><button class="toggle${st.claudeHooks ? ' on' : ''}" data-t="claudeHooks"></button></div>
+        <div class="opt"><div class="ol">Reprendre les conversations<small>Au redémarrage, chaque panneau rouvre sa conversation.</small></div><button class="toggle${st.resumeSessions ? ' on' : ''}" data-t="resumeSessions"></button></div>
+        <div class="opt"><div class="ol">Notifications Windows<small>Quand un Claude a fini ou attend ta validation, hors de vue.</small></div><button class="toggle${st.notifications ? ' on' : ''}" data-t="notifications"></button></div>
+      </div>
       <div class="sec"><h4>Interface</h4>
         <div class="opt"><div class="ol">Animations<small>Transitions des panneaux et des espaces</small></div><button class="toggle${st.animations ? ' on' : ''}" data-t="animations"></button></div>
         <div class="opt"><div class="ol">Marge du terminal</div><input type="range" min="2" max="24" step="1" value="${st.pad}" data-k="pad"><span class="val">${st.pad}</span></div>
@@ -1124,6 +1227,9 @@ function openSettings() {
       </div>
       <div class="sec"><h4>Dossier par défaut</h4>
         <div class="field-row"><input class="field mono" data-k="defaultCwd" placeholder="${esc(INFO.home)}" value="${esc(st.defaultCwd)}" spellcheck="false"><button class="btn" data-browse>${I.folder}</button></div>
+      </div>
+      <div class="sec"><h4>Mises à jour</h4>
+        <div class="opt"><div class="ol">Claude Deck ${esc(INFO.version)}<small id="upd-status">${esc(updText())}</small></div><button class="btn" data-upd>${UPD.state === 'ready' ? 'Redémarrer' : UPD.state === 'portable' ? 'Télécharger' : 'Rechercher'}</button></div>
       </div>
       <div class="sec"><h4>Raccourcis</h4><div class="keys">
         <span>Nouveau terminal Claude</span><kbd>Ctrl+Shift+T</kbd>
@@ -1153,6 +1259,9 @@ function openSettings() {
       b.classList.toggle('on', S.settings[k]);
       if (k === 'cursorBlink') applyTermOptions(); else if (k === 'animations') applyTheme();
     }
+    if (b.hasAttribute('data-upd')) {
+      if (UPD.state === 'ready' || UPD.state === 'portable') updateAction(); else api.update.check();
+    }
     if (b.hasAttribute('data-browse')) {
       const p = await api.pickFolder(S.settings.defaultCwd || INFO.home);
       if (p) { set('defaultCwd', p); draw(); }
@@ -1170,6 +1279,51 @@ function openSettings() {
   });
   d.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSettings(); e.stopPropagation(); });
 }
+
+// ---------- Mises à jour ----------
+let UPD = { state: 'idle' };
+function updText() {
+  switch (UPD.state) {
+    case 'checking': return 'Recherche en cours…';
+    case 'latest': return 'Tu as la dernière version.';
+    case 'downloading': return `Téléchargement de la ${UPD.version}… ${UPD.percent || 0} %`;
+    case 'ready': return `Version ${UPD.version} prête à installer.`;
+    case 'portable': return `Version ${UPD.version} disponible (version portable : à télécharger).`;
+    case 'error': return `Échec de la vérification : ${UPD.message || 'erreur inconnue'}`;
+    case 'dev': return 'Mode développement : pas de mise à jour.';
+    default: return 'Vérification automatique au démarrage et toutes les 6 h.';
+  }
+}
+function renderUpdate() {
+  const el = $('#st-update');
+  let html = '';
+  if (UPD.state === 'downloading') html = esc(updText());
+  if (UPD.state === 'ready') html = `<button class="link" data-u>Version ${esc(UPD.version)} prête · Redémarrer</button>`;
+  if (UPD.state === 'portable') html = `<button class="link" data-u>Version ${esc(UPD.version)} disponible · Télécharger</button>`;
+  el.innerHTML = html;
+  el.hidden = !html;
+  const s = document.getElementById('upd-status');
+  if (s) s.textContent = updText();
+  const b = document.querySelector('[data-upd]');
+  if (b) b.textContent = UPD.state === 'ready' ? 'Redémarrer' : UPD.state === 'portable' ? 'Télécharger' : 'Rechercher';
+}
+async function updateAction() {
+  if (UPD.state === 'portable') return api.openUrl(UPD.url || 'https://github.com/kyniops/claude-deck/releases/latest');
+  if (UPD.state !== 'ready') return;
+  const live = [...RT.values()].filter((r) => r.alive).length;
+  if (live) {
+    const ok = await modal({
+      title: `Installer la version ${UPD.version} ?`,
+      text: `${live} ${live > 1 ? 'terminaux seront fermés' : 'terminal sera fermé'}. Les conversations Claude reprendront au redémarrage.`,
+      ok: 'Redémarrer',
+    });
+    if (!ok) return;
+  }
+  clearTimeout(saveT);
+  localStorage.setItem(STORE, JSON.stringify(S));
+  api.update.install();
+}
+$('#st-update').addEventListener('click', (e) => { if (e.target.closest('[data-u]')) updateAction(); });
 
 // ---------- Barre d'état ----------
 function renderStatus() {
@@ -1256,6 +1410,8 @@ window.addEventListener('resize', () => requestAnimationFrame(moveIndicator));
 // ---------- Démarrage ----------
 (async () => {
   try { INFO = await api.info(); } catch {}
+  api.update.onState((s) => { UPD = s; renderUpdate(); });
+  api.update.get().then((s) => { UPD = s; renderUpdate(); }).catch(() => {});
   sanitize();
   applyTheme();
   for (const w of S.workspaces) wsEl(w);

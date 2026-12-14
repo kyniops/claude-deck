@@ -350,3 +350,23 @@ input, textarea { caret-color: var(--accent); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .tab:focus-visible, .mi:focus-visible, .launch:focus-visible { outline-offset: -2px; }
 .xterm-helper-textarea:focus-visible { outline: 0; }
+
+/* État des sessions Claude */
+.pane-status { flex: none; font-size: 12px; white-space: nowrap; color: var(--muted); transition: color .2s; }
+.pane-status:empty { display: none; }
+.pane-status.working { color: var(--accent); }
+.pane-status.waiting { color: var(--warn); font-weight: 600; }
+.pane-status.done { color: var(--ok); }
+.pane-state.working { background: var(--accent); opacity: 1; }
+.pane-state.waiting { background: var(--warn); opacity: 1; transform: scale(1.3); }
+.pane-state.done { background: var(--ok); opacity: 1; }
+.pane.focused .pane-state.waiting, .pane-state.waiting { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 25%, transparent); }
+.tab[data-cs="working"] .dot { box-shadow: 0 0 0 2px var(--bar), 0 0 0 3.5px color-mix(in srgb, var(--accent) 70%, transparent); }
+.tab[data-cs="done"] .dot { box-shadow: 0 0 0 2px var(--bar), 0 0 0 3.5px var(--ok); }
+.tab[data-cs="waiting"] .dot { box-shadow: 0 0 0 2px var(--bar), 0 0 0 3.5px var(--warn); }
+.tab .dot { transition: transform .3s var(--out), box-shadow .3s var(--out); }
+
+/* Mise à jour dans la barre d'état */
+#st-update { color: var(--accent); }
+#st-update .link { border: 0; padding: 0; background: none; color: var(--accent); font: inherit; font-weight: 600; cursor: default; }
+#st-update .link:hover { text-decoration: underline; text-underline-offset: 3px; }
