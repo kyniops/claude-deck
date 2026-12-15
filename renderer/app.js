@@ -47,8 +47,8 @@ const I = {
 
 const PROFILES = {
   claude: { label: 'Claude', cmd: 'claude', icon: 'spark', desc: 'Nouvelle session' },
-  'claude-c': { label: 'Claude · reprendre', cmd: 'claude --continue', icon: 'spark', desc: 'Dernière conversation' },
-  'claude-r': { label: 'Claude · sessions', cmd: 'claude --resume', icon: 'spark', desc: 'Choisir une session' },
+  'claude-c': { label: 'Claude · dernière conversation', cmd: 'claude --continue', icon: 'spark', desc: 'Dernière conversation' },
+  'claude-r': { label: 'Claude · reprise', cmd: 'claude --resume', icon: 'spark', desc: 'Choisir une conversation' },
   shell: { label: 'PowerShell', cmd: '', icon: 'shell', desc: 'Terminal simple' },
   custom: { label: 'Commande', cmd: '', icon: 'cmd', desc: 'Commande perso' },
 };
@@ -582,7 +582,7 @@ function emptyState(w) {
     <p>Aucun terminal ouvert · <b>${esc(basename(dir) || dir)}</b></p>
     <div class="launch-list">
       ${row('claude', 'Claude', 'Nouvelle session', 'spark')}
-      ${row('claude-c', 'Reprendre', 'Dernière conversation du dossier', 'restart')}
+      ${row('claude-r', 'Reprendre', 'Choisir une conversation du dossier', 'restart')}
       ${row('shell', 'PowerShell', 'Terminal sans Claude', 'shell')}
       ${row('folder', 'Autre dossier…', 'Claude dans le dossier de ton choix', 'folder')}
     </div></div>`;
@@ -593,7 +593,7 @@ function emptyState(w) {
   });
   return e;
 }
-const KEYS = { claude: 'Ctrl+Shift+T', shell: 'Ctrl+Shift+E' };
+const KEYS = { claude: 'Ctrl+Shift+T', 'claude-r': 'Ctrl+Shift+R', shell: 'Ctrl+Shift+E' };
 
 // ---------- Onglets ----------
 function renderTabs() {
@@ -1233,6 +1233,7 @@ function openSettings() {
       </div>
       <div class="sec"><h4>Raccourcis</h4><div class="keys">
         <span>Nouveau terminal Claude</span><kbd>Ctrl+Shift+T</kbd>
+        <span>Reprendre une conversation</span><kbd>Ctrl+Shift+R</kbd>
         <span>Nouveau PowerShell</span><kbd>Ctrl+Shift+E</kbd>
         <span>Fermer le panneau</span><kbd>Ctrl+Shift+W</kbd>
         <span>Agrandir / réduire</span><kbd>Ctrl+Shift+Entrée</kbd>
@@ -1347,6 +1348,7 @@ window.addEventListener('keydown', (e) => {
     const u = k.toUpperCase();
     if (u === 'T') act = () => addTerm('claude');
     else if (u === 'E') act = () => addTerm('shell');
+    else if (u === 'R') act = () => addTerm('claude-r');
     else if (u === 'W') act = () => f && closeTerm(f);
     else if (u === 'N') act = () => addWs();
     else if (k === 'Enter') act = () => f && toggleZoom(f);
@@ -1385,8 +1387,8 @@ $('#add-term-menu').addEventListener('click', (e) => {
   menu([
     { title: 'Nouveau terminal' },
     { label: 'Claude', icon: 'spark', hint: 'Ctrl+Shift+T', action: () => addTerm('claude') },
-    { label: 'Claude · reprendre', icon: 'restart', action: () => addTerm('claude-c') },
-    { label: 'Claude · choisir une session', icon: 'spark', action: () => addTerm('claude-r') },
+    { label: 'Claude · reprendre une conversation', icon: 'restart', hint: 'Ctrl+Shift+R', action: () => addTerm('claude-r') },
+    { label: 'Claude · dernière conversation', icon: 'spark', action: () => addTerm('claude-c') },
     { label: 'PowerShell', icon: 'shell', hint: 'Ctrl+Shift+E', action: () => addTerm('shell') },
     '-',
     { label: 'Claude dans un dossier…', icon: 'folder', action: () => addInFolder() },
