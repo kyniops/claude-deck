@@ -144,10 +144,32 @@ function flush(id) {
   if (p.buf) { send('pty:data', id, p.buf); p.buf = ''; }
 }
 
+// Marque le dossier comme approuvé dans ~/.claude.json pour que Claude Code
+// ne repose pas « Do you trust the files in this folder? » à chaque panneau.
+// Claude Code utilise les deux formes de chemin (C:\x et C:/x) : on règle les deux.
+function trustFolder(dir) {
+  const file = path.join(os.homedir(), '.claude.json');
+  let j;
+  try { j = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return; }
+  if (!j || typeof j !== 'object') return;
+  j.projects = j.projects || {};
+  const keys = [...new Set([path.resolve(dir), path.resolve(dir).replace(/\\/g, '/')])];
+  let changed = false;
+  for (const k of keys) {
+    const p = j.projects[k] || (j.projects[k] = {});
+    if (p.hasTrustDialogAccepted !== true) { p.hasTrustDialogAccepted = true; changed = true; }
+  }
+  if (!changed) return;
+  const tmp = `${file}.deck-${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify(j, null, 2)); fs.renameSync(tmp, file); }
+  catch { try { fs.unlinkSync(tmp); } catch {} }
+}
+
 ipcMain.handle('pty:spawn', (_e, { id, cwd, cmd, profile, hooks, cols, rows }) => {
   kill(id);
   const dir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
   let line = cmd || '';
+  if (isClaudeCmd(line)) trustFolder(dir);
   if (hooks && hookPort && isClaudeCmd(line) && process.platform === 'win32') {
     try { line += ` --settings ${psQuote(hookSettingsFile(id))}`; } catch {}
   }

@@ -1,7 +1,7 @@
 {
   "name": "claude-deck",
   "productName": "Claude Deck",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Gestionnaire de fenêtres / terminaux pour Claude Code, avec espaces de travail.",
   "main": "main.js",
   "private": true,
